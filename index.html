@@ -1,0 +1,511 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Esteira Runner - ESP32 BLE</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    body {
+      background-color: #0f172a;
+      color: #f8fafc;
+      font-family: system-ui, -apple-system, sans-serif;
+      display: flex;
+      flex-direction: column;
+      height: 100dvh;
+      overflow: hidden;
+      padding-bottom: 42px;
+    }
+    header {
+      background: #1e293b;
+      padding: 10px 14px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-bottom: 1px solid #334155;
+      z-index: 10;
+    }
+    .status-badge {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.85rem;
+      font-weight: 600;
+    }
+    .dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background-color: #ef4444;
+      box-shadow: 0 0 8px #ef4444;
+      transition: all 0.3s;
+    }
+    .dot.connected {
+      background-color: #22c55e;
+      box-shadow: 0 0 8px #22c55e;
+    }
+    button {
+      background: #3b82f6;
+      color: white;
+      border: none;
+      padding: 8px 14px;
+      border-radius: 8px;
+      font-weight: 600;
+      font-size: 0.85rem;
+      cursor: pointer;
+    }
+    button:active {
+      transform: scale(0.96);
+    }
+    button.disconnect {
+      background: #ef4444;
+    }
+    .hud {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 6px;
+      padding: 8px 12px;
+      background: #1e293b;
+      border-bottom: 1px solid #334155;
+    }
+    .card {
+      background: #0f172a;
+      padding: 6px 4px;
+      border-radius: 8px;
+      text-align: center;
+      border: 1px solid #334155;
+    }
+    .card-label {
+      font-size: 0.62rem;
+      text-transform: uppercase;
+      color: #94a3b8;
+    }
+    .card-value {
+      font-size: 1rem;
+      font-weight: 800;
+      color: #38bdf8;
+      margin-top: 2px;
+      font-variant-numeric: tabular-nums;
+    }
+    .card-value.highlight {
+      color: #fbbf24;
+    }
+    #game-container {
+      position: relative;
+      flex: 1;
+      width: 100%;
+      overflow: hidden;
+      background: linear-gradient(to bottom, #020617 0%, #1e1b4b 65%, #312e81 100%);
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+    .tap-hint {
+      position: absolute;
+      top: 12px;
+      right: 12px;
+      background: rgba(15, 23, 42, 0.75);
+      padding: 5px 10px;
+      border-radius: 20px;
+      font-size: 0.75rem;
+      color: #cbd5e1;
+      pointer-events: none;
+    }
+    .controls-bar {
+      background: #1e293b;
+      padding: 10px 14px;
+      border-top: 1px solid #334155;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .controls-bar label {
+      font-size: 0.8rem;
+      color: #cbd5e1;
+      white-space: nowrap;
+    }
+    input[type="range"] {
+      flex: 1;
+      accent-color: #38bdf8;
+    }
+  </style>
+</head>
+<body>
+
+  <header>
+    <div class="status-badge">
+      <div id="status-dot" class="dot"></div>
+      <span id="status-text">Desconectado</span>
+    </div>
+    <button id="btn-connect" onclick="toggleBluetooth()">Conectar ESP32 (Bluetooth)</button>
+  </header>
+
+  <div class="hud">
+    <div class="card">
+      <div class="card-label">Velocidade</div>
+      <div class="card-value" id="hud-kmh">0.00 <small style="font-size:0.6rem">km/h</small></div>
+    </div>
+    <div class="card">
+      <div class="card-label">RPM Polia</div>
+      <div class="card-value" id="hud-rpm">0.0</div>
+    </div>
+    <div class="card">
+      <div class="card-label">Distância</div>
+      <div class="card-value" id="hud-dist">0.00 <small style="font-size:0.6rem">km</small></div>
+    </div>
+    <div class="card">
+      <div class="card-label">Moedas</div>
+      <div class="card-value highlight" id="hud-coins">0</div>
+    </div>
+  </div>
+
+  <div id="game-container" onpointerdown="pular()">
+    <canvas id="gameCanvas"></canvas>
+    <div class="tap-hint">Toque na tela para pular</div>
+  </div>
+
+  <div class="controls-bar">
+    <label for="sim-slider">Simular km/h:</label>
+    <input type="range" id="sim-slider" min="0" max="18" step="0.5" value="0" oninput="atualizarSimulacao(this.value)" />
+    <span id="sim-val" style="font-size:0.85rem; font-weight:bold; width:40px; text-align:right;">0.0</span>
+  </div>
+
+  <script>
+    const SERVICE_UUID = "12345678-1234-1234-1234-123456789000";
+    const CHARACTERISTIC_UUID = "12345678-1234-1234-1234-123456789001";
+
+    let bleDevice = null;
+    let bleCharacteristic = null;
+    let conectado = false;
+
+    let rpmAtual = 0;
+    let velocidadeAlvoKmh = 0;
+    let velocidadeSuaveKmh = 0;
+    let distanciaMetros = 0;
+    let moedas = 0;
+
+    async function toggleBluetooth() {
+      if (conectado && bleDevice) {
+        bleDevice.gatt.disconnect();
+        return;
+      }
+
+      if (!navigator.bluetooth) {
+        alert("Web Bluetooth não disponível. Verifique se abriu no Google Chrome em HTTPS.");
+        return;
+      }
+
+      try {
+        atualizarStatusUI("Buscando...", false);
+        bleDevice = await navigator.bluetooth.requestDevice({
+          filters: [{ name: "ESTEIRA_ESP32" }],
+          optionalServices: [SERVICE_UUID]
+        });
+
+        bleDevice.addEventListener("gattserverdisconnected", onDesconectado);
+
+        const server = await bleDevice.gatt.connect();
+        const service = await server.getPrimaryService(SERVICE_UUID);
+        bleCharacteristic = await service.getCharacteristic(CHARACTERISTIC_UUID);
+
+        await bleCharacteristic.startNotifications();
+        bleCharacteristic.addEventListener("characteristicvaluechanged", aoReceberDadosBLE);
+
+        conectado = true;
+        document.getElementById("sim-slider").value = 0;
+        document.getElementById("sim-val").innerText = "0.0";
+        atualizarStatusUI("ESTEIRA_ESP32", true);
+      } catch (erro) {
+        console.error("Erro BLE:", erro);
+        atualizarStatusUI("Desconectado", false);
+      }
+    }
+
+    function onDesconectado() {
+      conectado = false;
+      velocidadeAlvoKmh = 0;
+      rpmAtual = 0;
+      atualizarStatusUI("Desconectado", false);
+    }
+
+    function atualizarStatusUI(texto, isConnected) {
+      const dot = document.getElementById("status-dot");
+      const statusText = document.getElementById("status-text");
+      const btn = document.getElementById("btn-connect");
+
+      statusText.innerText = texto;
+      if (isConnected) {
+        dot.classList.add("connected");
+        btn.innerText = "Desconectar";
+        btn.classList.add("disconnect");
+      } else {
+        dot.classList.remove("connected");
+        btn.innerText = "Conectar ESP32 (Bluetooth)";
+        btn.classList.remove("disconnect");
+      }
+    }
+
+    function aoReceberDadosBLE(event) {
+      const decoder = new TextDecoder("utf-8");
+      const texto = decoder.decode(event.target.value).trim();
+      const partes = texto.split(",");
+      if (partes.length >= 2) {
+        const rpmLido = parseFloat(partes[0]);
+        const velLida = parseFloat(partes[1]);
+        if (!isNaN(rpmLido)) rpmAtual = rpmLido;
+        if (!isNaN(velLida)) velocidadeAlvoKmh = Math.max(0, velLida);
+      }
+    }
+
+    function atualizarSimulacao(valor) {
+      if (conectado) return;
+      velocidadeAlvoKmh = parseFloat(valor);
+      rpmAtual = velocidadeAlvoKmh * 53.05;
+      document.getElementById("sim-val").innerText = velocidadeAlvoKmh.toFixed(1);
+    }
+
+    const canvas = document.getElementById("gameCanvas");
+    const ctx = canvas.getContext("2d");
+
+    function redimensionarCanvas() {
+      const container = document.getElementById("game-container");
+      canvas.width = container.clientWidth || window.innerWidth;
+      canvas.height = container.clientHeight || 400;
+    }
+    window.addEventListener("resize", redimensionarCanvas);
+    redimensionarCanvas();
+
+    const player = {
+      x: 75,
+      y: 100,
+      vy: 0,
+      width: 32,
+      height: 54,
+      noChao: true,
+      cicloPassada: 0
+    };
+
+    const GRAVIDADE = 1600;
+    const FORCA_PULO = -620;
+
+    function pular() {
+      if (player.noChao) {
+        player.vy = FORCA_PULO;
+        player.noChao = false;
+      }
+    }
+
+    let offsetChao = 0;
+    let offsetMontanhas = 0;
+    let offsetPredios = 0;
+    let listaMoedas = [];
+    let timerSpawnMoeda = 0;
+
+    const estrelas = Array.from({ length: 35 }, () => ({
+      x: Math.random(),
+      y: Math.random() * 0.55,
+      r: Math.random() * 1.8 + 0.5
+    }));
+
+    function atualizarJogo(dt) {
+      velocidadeSuaveKmh += (velocidadeAlvoKmh - velocidadeSuaveKmh) * Math.min(1, dt * 8);
+      if (velocidadeSuaveKmh < 0.05 && velocidadeAlvoKmh === 0) {
+        velocidadeSuaveKmh = 0;
+      }
+
+      const velocidadeMs = velocidadeSuaveKmh / 3.6;
+      distanciaMetros += velocidadeMs * dt;
+
+      document.getElementById("hud-kmh").innerHTML = `${velocidadeSuaveKmh.toFixed(2)} <small style="font-size:0.6rem">km/h</small>`;
+      document.getElementById("hud-rpm").innerText = rpmAtual.toFixed(1);
+      document.getElementById("hud-dist").innerHTML = `${(distanciaMetros / 1000).toFixed(2)} <small style="font-size:0.6rem">km</small>`;
+
+      const pixelsPorSegundo = velocidadeMs * 95;
+
+      offsetChao = (offsetChao + pixelsPorSegundo * dt) % 60;
+      offsetPredios = (offsetPredios + pixelsPorSegundo * 0.35 * dt) % 240;
+      offsetMontanhas = (offsetMontanhas + pixelsPorSegundo * 0.12 * dt) % 400;
+
+      const alturaChao = canvas.height - 65;
+      player.vy += GRAVIDADE * dt;
+      player.y += player.vy * dt;
+
+      if (player.y >= alturaChao - player.height) {
+        player.y = alturaChao - player.height;
+        player.vy = 0;
+        player.noChao = true;
+      }
+
+      if (velocidadeSuaveKmh > 0.2 && player.noChao) {
+        const freqPassada = 4 + velocidadeSuaveKmh * 1.1;
+        player.cicloPassada += freqPassada * dt;
+      } else if (player.noChao) {
+        player.cicloPassada = 0;
+      }
+
+      if (velocidadeSuaveKmh > 0.5) {
+        timerSpawnMoeda -= dt * (velocidadeSuaveKmh / 5);
+        if (timerSpawnMoeda <= 0) {
+          timerSpawnMoeda = 1.6 + Math.random() * 1.4;
+          const noAlto = Math.random() > 0.55;
+          listaMoedas.push({
+            x: canvas.width + 30,
+            y: noAlto ? alturaChao - 105 : alturaChao - 28,
+            r: 11,
+            coletada: false
+          });
+        }
+      }
+
+      for (let i = listaMoedas.length - 1; i >= 0; i--) {
+        const m = listaMoedas[i];
+        m.x -= pixelsPorSegundo * dt;
+
+        if (
+          !m.coletada &&
+          m.x + m.r > player.x &&
+          m.x - m.r < player.x + player.width &&
+          m.y + m.r > player.y &&
+          m.y - m.r < player.y + player.height
+        ) {
+          m.coletada = true;
+          moedas++;
+          document.getElementById("hud-coins").innerText = moedas;
+        }
+
+        if (m.x < -30 || m.coletada) {
+          listaMoedas.splice(i, 1);
+        }
+      }
+    }
+
+    function desenharPersonagem(ctx, x, y, ciclo, velKmh, noChao) {
+      ctx.save();
+      const centroX = x + 16;
+      const quadrilY = y + 32;
+      const ombroY = y + 14;
+      const inclinacao = Math.min(0.28, velKmh * 0.018);
+
+      const anguloPerna1 = noChao ? Math.sin(ciclo) * (0.35 + Math.min(0.6, velKmh * 0.04)) : 0.5;
+      const anguloPerna2 = noChao ? -anguloPerna1 : -0.4;
+
+      desenharMembro(ctx, centroX, quadrilY, anguloPerna2, 20, "#0284c7", 6);
+      desenharMembro(ctx, centroX + inclinacao * 10, ombroY, anguloPerna1 * 0.85, 16, "#f59e0b", 5);
+
+      ctx.strokeStyle = "#38bdf8";
+      ctx.lineWidth = 9;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.moveTo(centroX, quadrilY);
+      ctx.lineTo(centroX + Math.sin(inclinacao) * 18, ombroY);
+      ctx.stroke();
+
+      const cabecaX = centroX + Math.sin(inclinacao) * 23;
+      const cabecaY = ombroY - 9;
+      ctx.fillStyle = "#fde68a";
+      ctx.beginPath();
+      ctx.arc(cabecaX, cabecaY, 8, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = "#ef4444";
+      ctx.fillRect(cabecaX - 7, cabecaY - 4, 14, 3);
+
+      desenharMembro(ctx, centroX, quadrilY, anguloPerna1, 20, "#38bdf8", 6);
+      desenharMembro(ctx, centroX + inclinacao * 10, ombroY, anguloPerna2 * 0.85, 16, "#fbbf24", 5);
+
+      ctx.restore();
+    }
+
+    function desenharMembro(ctx, origemX, origemY, angulo, comprimento, cor, espessura) {
+      const fimX = origemX + Math.sin(angulo) * comprimento;
+      const fimY = origemY + Math.cos(angulo) * comprimento;
+      ctx.strokeStyle = cor;
+      ctx.lineWidth = espessura;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.moveTo(origemX, origemY);
+      ctx.lineTo(fimX, fimY);
+      ctx.stroke();
+    }
+
+    function desenharJogo() {
+      const w = canvas.width;
+      const h = canvas.height;
+      const alturaChao = h - 65;
+
+      ctx.clearRect(0, 0, w, h);
+
+      ctx.fillStyle = "rgba(255, 255, 255, 0.7)";
+      for (const e of estrelas) {
+        ctx.beginPath();
+        ctx.arc(e.x * w, e.y * h, e.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.fillStyle = "#fef08a";
+      ctx.beginPath();
+      ctx.arc(w - 65, 55, 22, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = "#1e1b4b";
+      for (let x = -offsetMontanhas; x < w + 400; x += 200) {
+        ctx.beginPath();
+        ctx.moveTo(x, alturaChao);
+        ctx.lineTo(x + 100, alturaChao - 120);
+        ctx.lineTo(x + 200, alturaChao);
+        ctx.fill();
+      }
+
+      ctx.fillStyle = "#0f172a";
+      for (let x = -offsetPredios; x < w + 240; x += 80) {
+        const alturaPredio = 55 + ((Math.abs(Math.floor((x + offsetPredios) / 80)) * 29) % 55);
+        ctx.fillRect(x, alturaChao - alturaPredio, 64, alturaPredio);
+      }
+
+      ctx.fillStyle = "#1e293b";
+      ctx.fillRect(0, alturaChao, w, 65);
+
+      ctx.fillStyle = "#38bdf8";
+      ctx.fillRect(0, alturaChao, w, 4);
+
+      ctx.fillStyle = "#475569";
+      for (let x = -offsetChao; x < w + 60; x += 60) {
+        ctx.fillRect(x, alturaChao + 24, 32, 6);
+      }
+
+      for (const m of listaMoedas) {
+        ctx.fillStyle = "#fbbf24";
+        ctx.beginPath();
+        ctx.arc(m.x, m.y, m.r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = "#d97706";
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      }
+
+      desenharPersonagem(ctx, player.x, player.y, player.cicloPassada, velocidadeSuaveKmh, player.noChao);
+    }
+
+    let ultimoTempo = performance.now();
+    function loopPrincipal(agora) {
+      const dt = Math.min(0.05, (agora - ultimoTempo) / 1000);
+      ultimoTempo = agora;
+
+      atualizarJogo(dt);
+      desenharJogo();
+
+      requestAnimationFrame(loopPrincipal);
+    }
+
+    requestAnimationFrame(loopPrincipal);
+  </script>
+</body>
+</html>
